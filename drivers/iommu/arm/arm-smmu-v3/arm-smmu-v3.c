@@ -11,10 +11,12 @@
 
 #include <linux/acpi.h>
 #include <linux/acpi_iort.h>
+#include <linux/arm-rsi-cmds.h>
 #include <linux/bitops.h>
 #include <linux/clk.h>
 #include <linux/crash_dump.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io-pgtable.h>
@@ -5791,6 +5793,10 @@ static void tegra_cmdqv_dt_probe(struct device_node *smmu_node,
 	struct platform_device *pdev;
 	struct device_node *np;
 
+	/* No RSI can validate a CMDQV yet. So use the standard CMDQ only */
+	if (is_realm_world())
+		return;
+
 	np = of_parse_phandle(smmu_node, "nvidia,cmdqv", 0);
 	if (!np)
 		return;
@@ -5818,8 +5824,14 @@ static void tegra_cmdqv_dt_probe(struct device_node *smmu_node,
 static void acpi_smmu_dsdt_probe_tegra241_cmdqv(struct acpi_iort_node *node,
 						struct arm_smmu_device *smmu)
 {
-	const char *uid = kasprintf(GFP_KERNEL, "%u", node->identifier);
 	struct acpi_device *adev;
+	const char *uid;
+
+	/* No RSI can validate a CMDQV yet. So use the standard CMDQ only */
+	if (is_realm_world())
+		return;
+
+	uid = kasprintf(GFP_KERNEL, "%u", node->identifier);
 
 	/* Look for an NVDA200C node whose _UID matches the SMMU node ID */
 	adev = acpi_dev_get_first_match_dev("NVDA200C", uid, -1);
@@ -6030,6 +6042,73 @@ err_remove:
 	return ERR_PTR(ret);
 }
 
+static void arm_smmu_clear_realm_private(void *dev)
+{
+	dma_set_cc_private(dev, false);
+}
+
+static int arm_smmu_probe_realm_vsmmu(struct arm_smmu_device *smmu,
+				      const struct resource *res)
+{
+	struct device *dev = smmu->dev;
+	unsigned long rsi_ret;
+	phys_addr_t top;
+
+	if (!is_realm_world())
+		return 0;
+
+	/*
+	 * The crashed kernel left the VSMMU active. And RSI_ARCH_DEV_ACTIVATE
+	 * fails on an active VSMMU. So a kdump kernel cannot activate it again.
+	 * Skip it. Each device then uses dma-direct, like a bypassed device.
+	 */
+	if (is_kdump_kernel()) {
+		dev_info(dev, "Realm SMMU is unsupported in a kdump kernel\n");
+		return -ENODEV;
+	}
+
+	/*
+	 * Currently the driver does not support a T=0 SMMU inside a realm. For
+	 * instance it does not make the page table allocations into shared
+	 * memory. If we are in a realm reject any SMMU that is not T=1.
+	 */
+	rsi_ret = rsi_vsmmu_get_info(res->start, &top);
+	if (rsi_ret != RSI_SUCCESS) {
+		dev_err(dev, "RSI_VSMMU_GET_INFO failed for %pr: %lu\n", res,
+			rsi_ret);
+		return -ENODEV;
+	}
+
+	/* Reject an MMIO range that differs from the trusted one */
+	if (top != res->end + 1) {
+		dev_err(dev, "VSMMU range %pr ends at %pa\n", res, &top);
+		return -EINVAL;
+	}
+
+	/* Only T=0 DMA can meet an RMR. So an RMR here is a firmware bug */
+	if (iort_has_rmr(dev_fwnode(dev))) {
+		dev_err(dev, FW_BUG "RMR found on a Realm SMMU\n");
+		return -EINVAL;
+	}
+
+	rsi_ret = rsi_arch_dev_activate(res->start, RSI_ARCH_DEV_SMMUV3);
+	if (rsi_ret != RSI_SUCCESS) {
+		dev_err(dev, "RSI_ARCH_DEV_ACTIVATE failed for %pr: %lu\n", res,
+			rsi_ret);
+		return -EIO;
+	}
+
+	/*
+	 * Once activated, the SMMU DMA follows DEV_FLAG_DMA_CC_PRIVATE so its
+	 * queues and tables are allocated from private memory, not the SWIOTLB
+	 * shared pool. It only translates for a device we've requested the RMM
+	 * to put into T=1.
+	 */
+	iommu_device_set_cc_private(&smmu->iommu, dev);
+
+	return devm_add_action_or_reset(dev, arm_smmu_clear_realm_private, dev);
+}
+
 static int arm_smmu_device_probe(struct platform_device *pdev)
 {
 	int irq, ret;
@@ -6058,19 +6137,27 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	smmu = arm_smmu_impl_probe(smmu);
-	if (IS_ERR(smmu))
-		return PTR_ERR(smmu);
-
 	/* Base address */
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res)
+	if (!res) {
+		put_device(smmu->impl_dev);
 		return -EINVAL;
+	}
 	if (resource_size(res) < arm_smmu_resource_size(smmu)) {
+		put_device(smmu->impl_dev);
 		dev_err(dev, "MMIO region too small (%pr)\n", res);
 		return -EINVAL;
 	}
 	ioaddr = res->start;
+
+	/* Validate a Realm SMMU before any implementation touches its MMIO */
+	ret = arm_smmu_probe_realm_vsmmu(smmu, res);
+	if (ret)
+		return ret;
+
+	smmu = arm_smmu_impl_probe(smmu);
+	if (IS_ERR(smmu))
+		return PTR_ERR(smmu);
 
 	/*
 	 * Don't map the IMPLEMENTATION DEFINED regions, since they may contain
