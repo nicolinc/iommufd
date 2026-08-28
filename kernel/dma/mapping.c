@@ -501,6 +501,27 @@ static void dma_setup_need_sync(struct device *dev)
 static inline void dma_setup_need_sync(struct device *dev) { }
 #endif /* !CONFIG_DMA_NEED_SYNC */
 
+/**
+ * dma_set_cc_private - Set whether @dev can DMA to private memory
+ * @dev: device whose DMA access to private memory is being updated
+ * @private: whether the device can DMA to private memory
+ *
+ * Called when a device is known to be able to DMA to the private memory. Some
+ * devices, like the IOMMU itself, do not use any IOMMU for their own DMA. Their
+ * kernel drivers will self-accept them with a driver specific check. Any other
+ * device, like a TDISP PCIe device, must be accepted into T=1.
+ *
+ * DMA mapping must not be active when this flag is changed. So a self-accepting
+ * driver should do that early during probe, after its check. The driver of any
+ * other device never sets it. Once such a device is accepted into T=1, the core
+ * sets this flag for it before its driver probes.
+ */
+void dma_set_cc_private(struct device *dev, bool private)
+{
+	dev_assign_dma_cc_private(dev, private);
+}
+EXPORT_SYMBOL_GPL(dma_set_cc_private);
+
 /*
  * The whole dma_get_sgtable() idea is fundamentally unsafe - it seems
  * that the intention is to allow exporting memory allocated via the
