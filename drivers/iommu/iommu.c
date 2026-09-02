@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/errno.h>
 #include <linux/host1x_context_bus.h>
+#include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/iommufd.h>
 #include <linux/idr.h>
@@ -312,6 +313,25 @@ int iommu_device_register(struct iommu_device *iommu,
 	return err;
 }
 EXPORT_SYMBOL_GPL(iommu_device_register);
+
+/**
+ * iommu_device_set_cc_private - Mark an IOMMU instance as confidential
+ * @iommu: the IOMMU instance
+ * @hwdev: the struct device of @iommu, whose own DMA reaches private memory
+ *
+ * Call this before @iommu makes any DMA allocation of its own, which is earlier
+ * than iommu_device_register(). Otherwise, the DMA API would put the queues and
+ * tables of @iommu in shared memory, which a confidential IOMMU cannot use.
+ */
+void iommu_device_set_cc_private(struct iommu_device *iommu,
+				 struct device *hwdev)
+{
+	if (WARN_ON(READ_ONCE(iommu->ready)))
+		return;
+	iommu->cc_private = true;
+	dma_set_cc_private(hwdev, true);
+}
+EXPORT_SYMBOL_GPL(iommu_device_set_cc_private);
 
 void iommu_device_unregister(struct iommu_device *iommu)
 {
