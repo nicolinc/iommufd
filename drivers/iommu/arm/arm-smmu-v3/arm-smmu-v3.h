@@ -1099,6 +1099,7 @@ struct arm_smmu_master {
 	 * be bitfields.
 	 */
 	bool				stall_enabled;
+	bool				pri_enabled;
 	unsigned int			ssid_bits;
 	unsigned int			iopf_refcount;
 };
