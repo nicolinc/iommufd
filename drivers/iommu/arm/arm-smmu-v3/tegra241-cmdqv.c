@@ -827,9 +827,17 @@ static void tegra241_cmdqv_hw_disable(struct arm_smmu_device *smmu)
 		container_of(smmu, struct tegra241_cmdqv, smmu);
 	u16 idx;
 
-	for (idx = 0; idx < cmdqv->num_vintfs; idx++)
-		if (cmdqv->vintfs[idx])
-			tegra241_vintf_hw_deinit(cmdqv->vintfs[idx]);
+	/*
+	 * A user-owned VINTF goes away with its iommufd file, which a regular
+	 * reboot closes by killing userspace first. A forced reboot or a kexec
+	 * might not, so deinit any enabled VINTF here, user-owned or not.
+	 */
+	for (idx = 0; idx < cmdqv->num_vintfs; idx++) {
+		struct tegra241_vintf *vintf = cmdqv->vintfs[idx];
+
+		if (vintf && READ_ONCE(vintf->enabled))
+			tegra241_vintf_hw_deinit(vintf);
+	}
 }
 
 static void tegra241_cmdqv_remove(struct arm_smmu_device *smmu)
