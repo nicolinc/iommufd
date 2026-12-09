@@ -8,6 +8,17 @@
 #include <linux/iommu-debug-pagealloc.h>
 #include <linux/msi.h>
 
+/*
+ * A vIOMMU translates either the T=0 or the T=1 IOVA space. The DMA API of the
+ * device uses the T=1 space only when DEV_FLAG_DMA_CC_PRIVATE is set. When the
+ * two spaces differ, the vIOMMU does not translate the DMA of the device. The
+ * translation is then identity, as if no IOMMU is present.
+ */
+static inline bool iommu_cc_viommu_bypassed(struct device *dev)
+{
+	return dev->iommu->iommu_dev->cc_private != dev_dma_cc_private(dev);
+}
+
 static inline const struct iommu_ops *dev_iommu_ops(struct device *dev)
 {
 	/*
