@@ -1225,6 +1225,16 @@ static int iommu_create_device_direct_mappings(struct iommu_domain *domain,
 	unsigned long pg_size;
 	int ret = 0;
 
+	/*
+	 * A direct-map region, like an RMR, describes a translation in effect
+	 * from boot into the OS. Only T=0 traffic can meet that, since the T=1
+	 * traffic is always blocked between the TDISP LOCKED and RUN states. A
+	 * confidential vIOMMU only translates T=1 traffic. So it ignores such
+	 * regions, and does not set require_direct for the device either.
+	 */
+	if (dev->iommu->iommu_dev->cc_private)
+		return 0;
+
 	pg_size = domain->pgsize_bitmap ? 1UL << __ffs(domain->pgsize_bitmap) : 0;
 
 	if (WARN_ON_ONCE(iommu_is_dma_domain(domain) && !pg_size))
@@ -4268,8 +4278,13 @@ int iommu_dma_prepare_msi(struct msi_desc *desc, phys_addr_t msi_addr)
 		return ret;
 
 	mutex_lock(&group->mutex);
-	/* An IDENTITY domain must pass through */
-	if (group->domain && group->domain->type != IOMMU_DOMAIN_IDENTITY) {
+	/*
+	 * An IDENTITY domain must pass through. A device in a CC VM must always
+	 * use T=0 for its MSI, and T=0 is always identity if a private IOMMU is
+	 * present.
+	 */
+	if (group->domain && group->domain->type != IOMMU_DOMAIN_IDENTITY &&
+	    !dev->iommu->iommu_dev->cc_private) {
 		switch (group->domain->cookie_type) {
 		case IOMMU_COOKIE_DMA_MSI:
 		case IOMMU_COOKIE_DMA_IOVA:
