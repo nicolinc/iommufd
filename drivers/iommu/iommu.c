@@ -1787,10 +1787,22 @@ __iommu_group_alloc_default_domain(struct iommu_group *group, int req_type)
 static struct iommu_domain *
 iommu_group_alloc_default_domain(struct iommu_group *group, int req_type)
 {
-	const struct iommu_ops *ops = dev_iommu_ops(iommu_group_first_dev(group));
+	struct device *first = iommu_group_first_dev(group);
+	const struct iommu_ops *ops = dev_iommu_ops(first);
 	struct iommu_domain *dom;
 
 	lockdep_assert_held(&group->mutex);
+
+	/*
+	 * A bypassed vIOMMU is not in the DMA path of the device. So attach the
+	 * device to the blocking domain, which keeps that vIOMMU path closed.
+	 * The DMA API then uses dma-direct, as if no IOMMU is present.
+	 */
+	if (iommu_cc_viommu_bypassed(first)) {
+		if (!ops->blocked_domain)
+			return ERR_PTR(-EINVAL);
+		return ops->blocked_domain;
+	}
 
 	/*
 	 * Allow legacy drivers to specify the domain that will be the default
@@ -2312,6 +2324,13 @@ struct iommu_domain *iommu_get_domain_for_dev(struct device *dev)
 
 	lockdep_assert_not_held(&group->mutex);
 
+	/*
+	 * A bypassed vIOMMU does not translate the DMA of the device. So report
+	 * no domain, as if no IOMMU is present.
+	 */
+	if (dev_has_iommu(dev) && iommu_cc_viommu_bypassed(dev))
+		return NULL;
+
 	return group->domain;
 }
 EXPORT_SYMBOL_GPL(iommu_get_domain_for_dev);
@@ -2394,6 +2413,10 @@ static int __iommu_attach_group(struct iommu_domain *domain,
 	dev = iommu_group_first_dev(group);
 	if (!dev_has_iommu(dev) ||
 	    !domain_iommu_ops_compatible(dev_iommu_ops(dev), domain))
+		return -EINVAL;
+
+	/* No domain attachment while the vIOMMU is bypassed */
+	if (iommu_cc_viommu_bypassed(dev))
 		return -EINVAL;
 
 	return __iommu_group_set_domain(group, domain);
@@ -3322,6 +3345,12 @@ static ssize_t iommu_group_store_type(struct iommu_group *group,
 		goto out_unlock;
 	}
 
+	/* No default domain change while the vIOMMU is bypassed */
+	if (iommu_cc_viommu_bypassed(iommu_group_first_dev(group))) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
 	ret = iommu_setup_default_domain(group, req_type);
 	if (ret)
 		goto out_unlock;
@@ -3424,6 +3453,13 @@ static int __iommu_group_alloc_blocking_domain(struct iommu_group *group)
 static int __iommu_take_dma_ownership(struct iommu_group *group, void *owner)
 {
 	int ret;
+
+	/*
+	 * A bypassed vIOMMU cannot isolate the DMA of the device. So it cannot
+	 * give a DMA owner, like VFIO, the isolation it needs.
+	 */
+	if (iommu_cc_viommu_bypassed(iommu_group_first_dev(group)))
+		return -EPERM;
 
 	if ((group->domain && group->domain != group->default_domain) ||
 	    !xa_empty(&group->pasid_array))
@@ -3687,6 +3723,12 @@ int iommu_attach_device_pasid(struct iommu_domain *domain,
 		goto out_unlock;
 	}
 
+	/* PASID cannot be used while the vIOMMU is bypassed */
+	if (iommu_cc_viommu_bypassed(dev)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
 	for_each_group_device(group, device) {
 		/*
 		 * Skip PASID validation for devices without PASID support
@@ -3777,6 +3819,12 @@ int iommu_replace_device_pasid(struct iommu_domain *domain,
 	 */
 	if (group->recovery_cnt) {
 		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	/* PASID cannot be used while the vIOMMU is bypassed */
+	if (iommu_cc_viommu_bypassed(dev)) {
+		ret = -EINVAL;
 		goto out_unlock;
 	}
 
@@ -4014,6 +4062,12 @@ int iommu_replace_group_handle(struct iommu_group *group,
 		return -EINVAL;
 
 	mutex_lock(&group->mutex);
+	/* Like attach, no replace while the vIOMMU is bypassed */
+	if (iommu_cc_viommu_bypassed(iommu_group_first_dev(group))) {
+		ret = -EINVAL;
+		goto err_unlock;
+	}
+
 	entry = iommu_make_pasid_array_entry(new_domain, handle);
 	ret = xa_reserve(&group->pasid_array, IOMMU_NO_PASID, GFP_KERNEL);
 	if (ret)
