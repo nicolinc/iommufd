@@ -55,6 +55,10 @@ static void arm_smmu_make_nested_cd_table_ste(
 	target->data[0] |= nested_domain->ste[0] &
 			   ~cpu_to_le64(STRTAB_STE_0_CFG);
 	target->data[1] |= nested_domain->ste[1];
+	/* As arm_smmu_make_cdtable_ste(), a non-stall master must not stall */
+	if (master->smmu->features & ARM_SMMU_FEAT_STALLS &&
+	    !master->stall_enabled)
+		target->data[1] |= cpu_to_le64(STRTAB_STE_1_S1STALLD);
 	/* Merge events for DoS mitigations on eventq */
 	target->data[1] |= cpu_to_le64(STRTAB_STE_1_MEV);
 }
