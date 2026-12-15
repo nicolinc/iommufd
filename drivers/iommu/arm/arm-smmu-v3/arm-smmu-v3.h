@@ -1092,8 +1092,13 @@ struct arm_smmu_master {
 	unsigned int			num_streams;
 	bool				ats_enabled : 1;
 	bool				ste_ats_enabled : 1;
+	bool				ats_always_on : 1;
+	/*
+	 * The flags below are read on the fault paths without the group mutex,
+	 * which serializes every write to the bitfields above. So, they cannot
+	 * be bitfields.
+	 */
 	bool				stall_enabled;
-	bool				ats_always_on;
 	unsigned int			ssid_bits;
 	unsigned int			iopf_refcount;
 };
