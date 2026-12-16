@@ -3687,10 +3687,12 @@ static void arm_smmu_sync_fault_irqs(struct arm_smmu_master *master)
 {
 	struct arm_smmu_device *smmu = master->smmu;
 
-	if (!master->stall_enabled)
+	if (!master->stall_enabled && !master->pri_enabled)
 		return;
-	if (smmu->evtq.q.irq)
+	if (master->stall_enabled && smmu->evtq.q.irq)
 		synchronize_irq(smmu->evtq.q.irq);
+	if (master->pri_enabled && smmu->priq.q.irq)
+		synchronize_irq(smmu->priq.q.irq);
 	if (smmu->combined_irq)
 		synchronize_irq(smmu->combined_irq);
 }
@@ -4671,6 +4673,49 @@ static int arm_smmu_master_prepare_ats(struct arm_smmu_master *master)
 	return arm_smmu_alloc_cd_tables(master);
 }
 
+static void arm_smmu_master_enable_pri(struct arm_smmu_master *master)
+{
+	struct arm_smmu_device *smmu = master->smmu;
+	struct pci_dev *pdev;
+	unsigned int reqs;
+
+	/* The core might call probe_finalize again on a probed device */
+	if (master->pri_enabled)
+		return;
+	if (!(smmu->features & ARM_SMMU_FEAT_PRI) || !smmu->evtq.iopf)
+		return;
+	/* PRI serves ATS: skip it where ATS can never be used */
+	if (!arm_smmu_ats_supported(master))
+		return;
+	pdev = to_pci_dev(master->dev);
+
+	if (!pci_pri_supported(pdev))
+		return;
+
+	/* A PASID-enabled device must accept the PASID in a PRG response */
+	if (pci_physfn(pdev)->pasid_enabled &&
+	    !pci_prg_resp_pasid_required(pdev))
+		return;
+
+	/* A stalling master resolves its faults without any page request */
+	if (master->stall_enabled) {
+		pci_warn(pdev, "stall enabled, skip PRI\n");
+		return;
+	}
+
+	if (master->num_streams != 1) {
+		pci_warn(pdev, "multi-SID master, skip PRI\n");
+		return;
+	}
+
+	reqs = 1 << smmu->priq.q.llq.max_n_shift;
+
+	if (!pci_reset_pri(pdev) && !pci_enable_pri(pdev, reqs))
+		master->pri_enabled = true;
+	else
+		pci_warn(pdev, "failed to enable PRI\n");
+}
+
 static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 {
 	int ret;
@@ -4733,12 +4778,19 @@ err_free_master:
 	return ERR_PTR(ret);
 }
 
+static void arm_smmu_probe_finalize(struct device *dev)
+{
+	arm_smmu_master_enable_pri(dev_iommu_priv_get(dev));
+}
+
 static void arm_smmu_release_device(struct device *dev)
 {
 	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
 
 	WARN_ON(master->iopf_refcount);
 
+	if (master->pri_enabled)
+		pci_disable_pri(to_pci_dev(master->dev));
 	arm_smmu_disable_pasid(master);
 	arm_smmu_remove_master(master);
 	if (arm_smmu_cdtab_allocated(&master->cd_table))
@@ -4845,6 +4897,7 @@ static const struct iommu_ops arm_smmu_ops = {
 	.domain_alloc_paging_flags = arm_smmu_domain_alloc_paging_flags,
 	.is_attach_deferred	= arm_smmu_is_attach_deferred,
 	.probe_device		= arm_smmu_probe_device,
+	.probe_finalize		= arm_smmu_probe_finalize,
 	.release_device		= arm_smmu_release_device,
 	.device_group		= arm_smmu_device_group,
 	.of_xlate		= arm_smmu_of_xlate,
