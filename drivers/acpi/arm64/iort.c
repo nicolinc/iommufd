@@ -1108,7 +1108,11 @@ static bool iort_rmr_has_dev(struct device *dev, u32 id_start,
 	return false;
 }
 
-static void iort_node_get_rmr_info(struct acpi_iort_node *node,
+/*
+ * Add the RMRs of @node to @head. If @head is NULL, only test for an RMR. Then
+ * return true if @node maps to @iommu, without allocating any memory.
+ */
+static bool iort_node_get_rmr_info(struct acpi_iort_node *node,
 				   struct acpi_iort_node *iommu,
 				   struct device *dev, struct list_head *head)
 {
@@ -1122,12 +1126,12 @@ static void iort_node_get_rmr_info(struct acpi_iort_node *node,
 	if (!node->mapping_offset || !node->mapping_count) {
 		pr_err(FW_BUG "Invalid ID mapping, skipping RMR node %p\n",
 		       node);
-		return;
+		return false;
 	}
 
 	rmr = (struct acpi_iort_rmr *)node->node_data;
 	if (!rmr->rmr_offset || !rmr->rmr_count)
-		return;
+		return false;
 
 	map = ACPI_ADD_PTR(struct acpi_iort_id_mapping, node,
 			   node->mapping_offset);
@@ -1151,23 +1155,28 @@ static void iort_node_get_rmr_info(struct acpi_iort_node *node,
 					     map->id_count))
 			continue;
 
+		if (!head)
+			return true;
+
 		/* Retrieve SIDs associated with the Node. */
 		sids = iort_rmr_alloc_sids(sids, num_sids, map->output_base,
 					   map->id_count + 1);
 		if (!sids)
-			return;
+			return false;
 
 		num_sids += map->id_count + 1;
 	}
 
 	if (!sids)
-		return;
+		return false;
 
 	iort_get_rmrs(node, smmu, sids, num_sids, head);
 	kfree(sids);
+	return false;
 }
 
-static void iort_find_rmrs(struct acpi_iort_node *iommu, struct device *dev,
+/* If @head is NULL, return true on the first RMR node that maps to @iommu */
+static bool iort_find_rmrs(struct acpi_iort_node *iommu, struct device *dev,
 			   struct list_head *head)
 {
 	struct acpi_table_iort *iort;
@@ -1176,7 +1185,7 @@ static void iort_find_rmrs(struct acpi_iort_node *iommu, struct device *dev,
 
 	/* Only supports ARM DEN 0049E.d onwards */
 	if (iort_table->revision < 5)
-		return;
+		return false;
 
 	iort = (struct acpi_table_iort *)iort_table;
 
@@ -1188,14 +1197,17 @@ static void iort_find_rmrs(struct acpi_iort_node *iommu, struct device *dev,
 	for (i = 0; i < iort->node_count; i++) {
 		if (WARN_TAINT(iort_node >= iort_end, TAINT_FIRMWARE_WORKAROUND,
 			       "IORT node pointer overflows, bad table!\n"))
-			return;
+			return false;
 
-		if (iort_node->type == ACPI_IORT_NODE_RMR)
-			iort_node_get_rmr_info(iort_node, iommu, dev, head);
+		if (iort_node->type == ACPI_IORT_NODE_RMR &&
+		    iort_node_get_rmr_info(iort_node, iommu, dev, head))
+			return true;
 
 		iort_node = ACPI_ADD_PTR(struct acpi_iort_node, iort_node,
 					 iort_node->length);
 	}
+
+	return false;
 }
 
 /*
@@ -1330,6 +1342,23 @@ void iort_put_rmr_sids(struct fwnode_handle *iommu_fwnode,
 		entry->free(NULL, entry);
 }
 EXPORT_SYMBOL_GPL(iort_put_rmr_sids);
+
+/**
+ * iort_has_rmr - Test if any IORT RMR node maps to an IOMMU
+ * @iommu_fwnode: fwnode associated with IOMMU
+ *
+ * It checks the same RMR nodes as iort_get_rmr_sids(), but allocates nothing.
+ * So it cannot miss an RMR node due to an allocation failure.
+ *
+ * Return: true if any RMR node with RMR descriptors maps to the IOMMU
+ */
+bool iort_has_rmr(struct fwnode_handle *iommu_fwnode)
+{
+	struct acpi_iort_node *iommu = iort_get_iort_node(iommu_fwnode);
+
+	return iommu && iort_find_rmrs(iommu, NULL, NULL);
+}
+EXPORT_SYMBOL_GPL(iort_has_rmr);
 
 static inline bool iort_iommu_driver_enabled(u8 type)
 {
