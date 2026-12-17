@@ -42,6 +42,7 @@ void iort_get_rmr_sids(struct fwnode_handle *iommu_fwnode,
 		       struct list_head *head);
 void iort_put_rmr_sids(struct fwnode_handle *iommu_fwnode,
 		       struct list_head *head);
+bool iort_has_rmr(struct fwnode_handle *iommu_fwnode);
 /* IOMMU interface */
 int iort_dma_get_ranges(struct device *dev, u64 *limit);
 int iort_iommu_configure_id(struct device *dev, const u32 *id_in);
@@ -64,6 +65,8 @@ static inline
 void iort_get_rmr_sids(struct fwnode_handle *iommu_fwnode, struct list_head *head) { }
 static inline
 void iort_put_rmr_sids(struct fwnode_handle *iommu_fwnode, struct list_head *head) { }
+static inline bool iort_has_rmr(struct fwnode_handle *iommu_fwnode)
+{ return false; }
 /* IOMMU interface */
 static inline int iort_dma_get_ranges(struct device *dev, u64 *limit)
 { return -ENODEV; }
